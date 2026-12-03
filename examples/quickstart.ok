@@ -1,0 +1,82 @@
+module quickstart;
+
+import "pkg/memcached/src/memcached" take Client, Expiry, CasOutcome, MemcachedError;
+import "os/environment" take Environment;
+import "time/duration" take Duration;
+import "io/stdout" take Stdout;
+
+// Stores, reads, counts and swaps a few items. The server comes from the
+// environment: MEMCACHED_HOST (127.0.0.1 unless set) and MEMCACHED_PORT.
+
+async main() is int {
+    let out = Stdout();
+    let env = Environment();
+    let client = Client(
+        host: env.maybe("MEMCACHED_HOST").text() else "127.0.0.1",
+        port: env.int("MEMCACHED_PORT"),
+        command_timeout: Duration(seconds: 2.rat())
+    );
+    out.writeln("connected: ", (await client.connect()).starts_with("1."));
+
+    // A value with flags and an expiry; a miss is none, not an error.
+    await client.set(
+        key: "quickstart:greeting",
+        value: "hello",
+        expiry: Expiry.after(Duration(seconds: 60.rat())),
+        flags: 1
+    );
+    match await client.get("quickstart:greeting") {
+        case Maybe.some(item): out.writeln(
+            "get: ",
+            item.string(),
+            " (flags ",
+            item.flags().string(),
+            ")"
+        );
+        case Maybe.none: out.writeln("get: miss");
+    }
+    out.writeln("missing: ", (await client.get("quickstart:nothing")) == Maybe.none);
+
+    // add stores only what is not there yet.
+    await client.delete("quickstart:lock");
+    out.writeln("first add: ", await client.add("quickstart:lock", "mine"));
+    out.writeln("second add: ", await client.add("quickstart:lock", "yours"));
+
+    // Counters.
+    await client.set("quickstart:visits", "0");
+    await client.increment("quickstart:visits");
+    out.writeln("visits: ", ((await client.increment("quickstart:visits", 10)) else 0).string());
+
+    // Check-and-set: store only if nobody changed the item since it was read.
+    let read = await client.get("quickstart:greeting") else throw MemcachedError.closed;
+    let first = await client.check_and_set(item: read, value: "hello again");
+    let second = await client.check_and_set(item: read, value: "stale write");
+    out.writeln("cas: ", first == CasOutcome.stored, " then ", second == CasOutcome.changed);
+
+    // Several keys in one round trip.
+    let found = await client.get_many(
+        ["quickstart:greeting", "quickstart:visits", "quickstart:nothing"]
+    );
+    out.writeln(
+        "get_many: ",
+        found.size().string(),
+        " hits, greeting = ",
+        found["quickstart:greeting"].string()
+    );
+
+    // Typed errors.
+    let refused = try {
+        await client.increment("quickstart:greeting");
+        "counted";
+    }
+    catch e is MemcachedError {
+        e.text();
+    };
+    out.writeln("error: ", refused);
+
+    for ["quickstart:greeting", "quickstart:lock", "quickstart:visits"] -> key {
+        await client.delete(key);
+    }
+    client.close();
+    0;
+}

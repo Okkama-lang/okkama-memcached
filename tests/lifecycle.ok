@@ -1,0 +1,323 @@
+module suite/lifecycle;
+
+import "src/memcached" take Client, Item, MemcachedError;
+import "os/environment" take Environment;
+import "os/run" take Run;
+import "time/clock" take SystemClock, Now, MonotonicInstant;
+import "time/duration" take Duration;
+import "async/timeout" take Within, TimedOut;
+import "async/atomic" take Atomic;
+
+// The connection's life against a live memcached (scripts/memcached-up.sh):
+// tasks sharing a client, deadlines, cancellation, close, a server restart
+// and authentication. MEMCACHED_PAUSE, MEMCACHED_RESUME and MEMCACHED_RESTART
+// are shell commands that freeze, thaw and restart the plain server; the
+// suite must run alone against it.
+
+// The live servers, the server commands and keys no other run uses.
+object Live {
+    has stamp is string;
+    has env is Environment;
+
+    // Keys stamped with the time of this run.
+    Live() {
+        stamp = Now().instant().unix_duration().nanoseconds().string();
+        env = Environment();
+    }
+
+    // A client of the plain server with command_timeout.
+    client(timeout is Duration) is Client {
+        Client(host: self.host(), port: env.int("MEMCACHED_PORT"), command_timeout: timeout);
+    }
+
+    // A client of the server that requires authentication.
+    authenticated(password is string) is Client {
+        Client(
+            host: self.host(),
+            port: env.int("MEMCACHED_AUTH_PORT"),
+            username: env.text("MEMCACHED_USER"),
+            password: password
+        );
+    }
+
+    // The test password.
+    password() is string {
+        env.text("MEMCACHED_PASSWORD");
+    }
+
+    // A client of the authenticating server without credentials.
+    anonymous() is Client {
+        Client(host: self.host(), port: env.int("MEMCACHED_AUTH_PORT"));
+    }
+
+    // A key of this run.
+    key(name is string) is string {
+        "suite:" + name + ":" + stamp;
+    }
+
+    // Runs the shell command in name, whatever its exit status (to undo a
+    // pause that may already be undone).
+    async tried(name is string) is void {
+        await Run("sh", ["-c", env.text(name)]).completion();
+    }
+
+    // Runs the shell command in the environment variable name.
+    async ran(name is string) is void {
+        await Run("sh", ["-c", env.text(name)]).text();
+    }
+
+    // Waits until the plain server answers again.
+    async back() is void {
+        let clock = SystemClock();
+        loop {
+            let probe = self.client(Duration(seconds: 1.rat()));
+            let up = try {
+                await probe.connect();
+                true;
+            }
+            catch e is MemcachedError {
+                false;
+            };
+            last if up;
+            await clock.wait(Duration(seconds: rat(1, 10)));
+        }
+    }
+
+    hidden host() is string {
+        env.maybe("MEMCACHED_HOST").text() else "127.0.0.1";
+    }
+}
+
+// Milliseconds since start.
+object Elapsed {
+    has start is MonotonicInstant;
+
+    // From now.
+    Elapsed() {
+        start = SystemClock().monotonic_instant();
+    }
+
+    // Whole milliseconds so far.
+    millis() is int {
+        int(SystemClock().monotonic_instant().minus(start).nanoseconds() / 1000000);
+    }
+}
+
+// A task that increments one counter count times.
+object Counting {
+    has client is Client;
+    has key is string;
+    has count is int;
+
+    // count increments of key through client.
+    Counting(:client, :key, :count);
+
+    // Done when every increment is.
+    async counted() is int {
+        for 0..count -> _ {
+            await client.increment(key);
+        }
+        count;
+    }
+}
+
+// A get as a task of its own.
+object Reading {
+    has client is Client;
+    has key is string;
+
+    // A get of key through client.
+    Reading(:client, :key);
+
+    // The item, none on a miss.
+    async item() is Maybe<Item> {
+        await client.get(key);
+    }
+}
+
+// Ticks every 20 ms until told to stop; how many ticks there were.
+object Ticker {
+    has stop is Atomic<bool>;
+
+    // A ticker stopped by stop.
+    Ticker(:stop);
+
+    // The ticks until stop.
+    async ticks() is int {
+        let clock = SystemClock();
+        let ticks = Atomic(0);
+        loop {
+            last if stop.value();
+            await clock.wait(Duration(seconds: rat(2, 100)));
+            ticks.replace(ticks.value() + 1);
+        }
+        ticks.value();
+    }
+}
+
+async test "eight tasks share one client and one connection" {
+    let live = Live();
+    let client = live.client(Duration(seconds: 2.rat()));
+    let key = live.key("shared");
+    await client.set(key, "0");
+    let tasks = (0..8).map() -> _ {
+        spawn Counting(client: client, key: key, count: 50).counted();
+    };
+    for tasks -> task {
+        await task;
+    }
+    test.is(await client.increment(key, 0), Maybe.some(400));
+    test.is(client.connects(), 1);
+}
+
+async test "a frozen server: deadlines, cancellation and close are prompt, and nothing is resent" {
+    let live = Live();
+    let client = live.client(Duration(seconds: 1.rat()));
+    let key = live.key("frozen");
+    await client.set(key, "before");
+    await live.ran("MEMCACHED_PAUSE");
+    defer await live.tried("MEMCACHED_RESUME");
+
+    // command_timeout: the outcome is unknown, the connection is dropped.
+    let timing = Elapsed();
+    test.is(
+        test.throws(MemcachedError) {
+            await client.set(key, "during");
+        },
+        MemcachedError.timeout
+    );
+    test.ok(timing.millis() >= 900 && timing.millis() < 2500);
+
+    // A Within shorter than command_timeout settles at its own limit, and
+    // other tasks run meanwhile.
+    let stop = Atomic(false);
+    let ticker = spawn Ticker(stop: stop).ticks();
+    let limited = Elapsed();
+    let bounded = try {
+        await Within(
+            origin: client.get(key),
+            limit: Duration(seconds: rat(3, 10)),
+            clock: SystemClock()
+        ).outcome();
+        "answered";
+    }
+    catch e is TimedOut {
+        "timed out";
+    };
+    stop.replace(true);
+    test.is(bounded, "timed out");
+    test.ok(limited.millis() < 900);
+    test.ok((await ticker) >= 5);
+
+    // Cancellation of a running command settles at once.
+    let pending = spawn Reading(client: client, key: key).item();
+    await SystemClock().wait(Duration(seconds: rat(1, 10)));
+    let cancelling = Elapsed();
+    pending.cancel();
+    let cancelled = try {
+        await pending;
+        "answered";
+    }
+    catch e is Cancelled {
+        "cancelled";
+    };
+    test.is(cancelled, "cancelled");
+    test.ok(cancelling.millis() < 500);
+
+    // close() fails the running command at once; later ones are closed.
+    let other = live.client(Duration(seconds: 10.rat()));
+    let running = spawn Reading(client: other, key: key).item();
+    await SystemClock().wait(Duration(seconds: rat(1, 10)));
+    let closing = Elapsed();
+    other.close();
+    let closed = try {
+        await running;
+        "answered";
+    }
+    catch MemcachedError.disconnected(message) {
+        message;
+    }
+    catch e is MemcachedError {
+        e.text();
+    };
+    test.ok(closed == "the client was closed" || closed == "MemcachedError.closed");
+    test.ok(closing.millis() < 500);
+    test.is(
+        test.throws(MemcachedError) {
+            await other.get(key);
+        },
+        MemcachedError.closed
+    );
+    other.close();
+    test.ok(other.closed());
+
+    await live.ran("MEMCACHED_RESUME");
+    await live.back();
+    // The timed-out set may or may not have run; it was never sent again.
+    let after = (await client.get(key) else throw MemcachedError.closed).string();
+    test.ok(after == "before" || after == "during");
+    test.ok(client.connects() >= 2);
+}
+
+async test "a restarted server is reconnected before the next command" {
+    let live = Live();
+    let client = live.client(Duration(seconds: 2.rat()));
+    let key = live.key("restart");
+    await client.set(key, "before");
+    await live.ran("MEMCACHED_RESTART");
+    await live.back();
+    test.is(await client.get(key), Maybe<Item>.none);
+    await client.set(key, "after");
+    test.is((await client.get(key) else throw MemcachedError.closed).string(), "after");
+    test.is(client.connects(), 2);
+}
+
+async test "a closed client refuses commands and closing twice is fine" {
+    let live = Live();
+    let client = live.client(Duration(seconds: 2.rat()));
+    await client.set(live.key("closing"), "x");
+    test.ok(client.connected());
+    client.close();
+    client.close();
+    test.ok(client.closed());
+    test.is(client.connected(), false);
+    test.is(
+        test.throws(MemcachedError) {
+            await client.get(live.key("closing"));
+        },
+        MemcachedError.closed
+    );
+}
+
+async test "authentication: the right password, a wrong one, none" {
+    let live = Live();
+    let client = live.authenticated(live.password());
+    let key = live.key("auth");
+    await client.set(key, "inside");
+    test.is((await client.get(key) else throw MemcachedError.closed).string(), "inside");
+    let wrong = live.authenticated("not-the-password");
+    let refused = test.throws(MemcachedError) {
+        await wrong.connect();
+    };
+    test.ok(refused.text().starts_with("MemcachedError.auth_failed"));
+    test.is(refused.text().contains("not-the-password"), false);
+    let anonymous = test.throws(MemcachedError) {
+        await live.anonymous().get(key);
+    };
+    test.ok(anonymous.text().starts_with("MemcachedError.auth_failed"));
+}
+
+async test "connect failures are typed and nothing is sent" {
+    let unreachable = Client(
+        host: "127.0.0.1",
+        port: 1,
+        connect_timeout: Duration(seconds: 1.rat())
+    );
+    test.ok(test.throws(MemcachedError) {
+        await unreachable.connect();
+    }.text().starts_with("MemcachedError.connect_failed"));
+    let unknown = Client(host: "unknown-host.invalid", connect_timeout: Duration(seconds: 2.rat()));
+    test.ok(test.throws(MemcachedError) {
+        await unknown.get("k");
+    }.text().starts_with("MemcachedError.connect_failed"));
+}

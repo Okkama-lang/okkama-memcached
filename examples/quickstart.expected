@@ -1,0 +1,9 @@
+connected: true
+get: hello (flags 1)
+missing: true
+first add: true
+second add: false
+visits: 11
+cas: true then true
+get_many: 2 hits, greeting = hello again
+error: MemcachedError.not_numeric
