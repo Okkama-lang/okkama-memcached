@@ -158,6 +158,9 @@ impl Session {
     /// `ttl` is memcached's exptime (relative seconds up to 30 days, else a
     /// Unix time); `None` stores without expiry and is required for append
     /// and prepend, which keep the item's.
+    // The arguments are the store's wire fields one by one, as the native
+    // glue passes them.
+    #[allow(clippy::too_many_arguments)]
     pub fn store(
         &self,
         mode: Mode,
