@@ -1,0 +1,6 @@
+# Local test runs and Blade projects
+.test/
+target/
+pkg/
+pkg.blade-new/
+.DS_Store
