@@ -25,7 +25,7 @@ license is granted. Do not add one without his decision.
 | Platform | Okkama side (check, module tests, Blade sync) | Rust core (unit + live tests) | Extension, `blade build/run`, Okkama suites |
 |---|---|---|---|
 | macOS arm64 | verified locally | verified locally | verified locally |
-| Linux x86_64 | CI | CI | **blocked in CI** by the unpublished SDK (see [CI](#ci)) |
+| Linux x86_64 | CI | CI | **blocked in CI** by the unpublished SDK (see [CI](#ci)); verified locally under emulation (see [Platforms](#platforms)) |
 
 ## Install
 
@@ -437,5 +437,12 @@ token, no secrets ([runs](https://github.com/Okkama-lang/okkama-memcached/action
 - **macOS arm64**: verified locally end to end with the released 0.7.2 archive: core unit and live
   tests; `scripts/check.sh`; `scripts/okkama-tests.sh` (clean project, `blade sync`, `blade build`,
   `blade run` of the quickstart, both suites), also with `OKKAMA_EXT_CHECK=1`.
-- **Linux x86_64**: the Okkama checks and the Rust core with its live tests run in CI. The
-  extension and the Okkama suites have not run on Linux: the CI job is blocked as described above.
+- **Linux x86_64**: the Okkama checks and the Rust core with its live tests (cancellation against a
+  frozen server included) run in CI on Ubuntu 24.04. The extension has not run natively on Linux:
+  the CI job is blocked as described above. Under emulation only: the extension cross-compiled for
+  `x86_64-unknown-linux-gnu` (rustc 1.99 in an arm64 container), then the released Linux 0.7.2
+  `okkama` in an emulated amd64 container ran the module tests, the quickstart (output identical),
+  `tests/commands.ok` with `OKKAMA_EXT_CHECK=1`, and the `lifecycle.ok` cases that need no control
+  of the server (shared client, close, authentication, connect failures) against the same
+  memcached containers. The frozen-server and restart cases need Docker from inside the test and
+  ran on macOS only.
