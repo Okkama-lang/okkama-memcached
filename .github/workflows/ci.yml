@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, "work/**"]
+  workflow_dispatch:
+
+# Read-only token; no job needs more, and no job uses a secret.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  OKKAMA_VERSION: "0.7.2"
+  RUST_VERSION: "1.97"
+  CARGO_TERM_COLOR: never
+
+jobs:
+  okkama:
+    name: Okkama (fmt, check, lint, module tests, README, clean Blade project compile)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (sha256 checked against the release and the pin)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Checks, module tests, README quickstart, blade sync and compile in a clean project
+        run: scripts/check.sh
+
+  core:
+    name: Rust core (fmt, clippy, locked build, unit tests, live tests against memcached 1.6.41)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_VERSION"
+      - name: rustfmt (core and native glue)
+        run: rustfmt --check --edition 2024 core/src/*.rs core/tests/*.rs native/src/lib.rs
+      - name: clippy
+        run: cargo clippy --locked --all-targets --manifest-path core/Cargo.toml -- -D warnings
+      - name: Build with the lockfile
+        run: cargo build --locked --manifest-path core/Cargo.toml
+      - name: Unit tests (scripted servers)
+        run: cargo test --locked --manifest-path core/Cargo.toml --lib
+      - name: Start memcached (plain and with authentication), pinned image
+        run: scripts/memcached-up.sh
+      - name: Live tests against the real server
+        env:
+          MEMCACHED_TEST_REQUIRED: "1"
+        run: |
+          . scripts/test-env.sh
+          cargo test --locked --manifest-path core/Cargo.toml --test live -- --test-threads 1
+      - name: Server logs on failure
+        if: failure()
+        run: |
+          docker logs --tail 50 okkama-memcached-plain || true
+          docker logs --tail 50 okkama-memcached-auth || true
+
+  extension:
+    name: Native extension, Blade build/run, Okkama suites (needs the unpublished SDK)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      # How Cargo reaches the unpublished okkama-ext (Okkama-lang/okkama#1238):
+      # "git=URL,rev=REV" once the SDK is in a public repository. Unset today.
+      OKKAMA_EXT_SDK: ${{ vars.OKKAMA_EXT_SDK }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: SDK availability
+        run: |
+          if [ -z "$OKKAMA_EXT_SDK" ]; then
+            echo "::error title=BLOCKED: SDK not public::okkama-ext 0.1.0 is neither on crates.io nor in a public repository (Okkama-lang/okkama#1238). The native extension cannot be built, so blade build/run and the Okkama suites below do not run. This job fails on purpose instead of showing a skipped integration as green."
+            exit 1
+          fi
+      - name: Install Okkama ${{ env.OKKAMA_VERSION }} (sha256 checked against the release and the pin)
+        run: |
+          scripts/install-okkama.sh "$OKKAMA_VERSION" linux-x86_64 "$RUNNER_TEMP/okkama"
+          echo "$RUNNER_TEMP/okkama/bin" >> "$GITHUB_PATH"
+      - name: Rust ${{ env.RUST_VERSION }}
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal
+          rustup default "$RUST_VERSION"
+      - name: Start memcached
+        run: scripts/memcached-up.sh
+      - name: Clean Blade project; blade build, blade run (quickstart), Okkama suites through the extension
+        run: scripts/okkama-tests.sh
