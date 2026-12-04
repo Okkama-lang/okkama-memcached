@@ -1,0 +1,28 @@
+[package]
+name = "okkama-memcached-native"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+description = "Okkama native extension memcached/native: the SDK glue over okkama-memcached-core"
+
+[lib]
+name = "okkama_memcached"
+crate-type = ["cdylib"]
+
+[dependencies]
+# The Rust SDK as it will be published (Okkama #1238; SDK 0.1.0, ABI 1, with
+# the cancellation flag of #1257). It is not on crates.io yet: until it is, the
+# consumer points Cargo at an SDK copy with [patch.crates-io] in a
+# .cargo/config.toml (see README, "Install"). This repository ships no SDK code.
+okkama-ext = "0.1.0"
+okkama-memcached-core = { path = "../core" }
+
+[workspace]
+
+[profile.release]
+# Panics must unwind: the SDK turns them into OKK_PANIC.
+panic = "unwind"
+# With no debug info at all, the macOS linker of Xcode 27 writes a dylib that
+# dyld refuses ("mis-aligned LINKEDIT string pool"); line tables avoid it.
+debug = "line-tables-only"

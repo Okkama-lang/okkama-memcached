@@ -1,0 +1,710 @@
+module memcached;
+
+import "native" as mn;
+import "async/atomic" take Atomic;
+import "encoding/utf" take Utf8Encoded, Utf8Decoded, InvalidUtf8;
+import "io/stream" take Closing;
+import "strings/parse" take Number;
+import "time/clock" take Instant;
+import "time/duration" take Duration;
+
+// A memcached client: get and multi-get, set, add, replace, append, prepend,
+// check-and-set, delete, touch, get-and-touch and counters, with binary
+// values, 32-bit client flags and explicit expiry. A thin wrapper over a Rust
+// extension (memcached/native) that speaks memcached's meta protocol through
+// the memcache crate.
+//
+//     let client = Client(host: "localhost", port: 11211);
+//     await client.set(key: "greeting", value: "hello", expiry: Expiry.after(Duration(seconds: 60.rat())));
+//     match await client.get("greeting") {
+//         case Maybe.some(item): Stdout().writeln(item.string());
+//         case Maybe.none: Stdout().writeln("miss");
+//     }
+//
+// One Client is one connection, opened on the first command (or by
+// connect()) and used by one command at a time; concurrent tasks take turns.
+// A command that times out, is cancelled or loses its connection after it
+// may have been sent has an unknown outcome: the connection is dropped, the
+// error is thrown and the command is never sent again. The next command
+// reconnects.
+
+// memcached's default item size limit (-I), 1 MiB: the default value_limit.
+const ITEM_LIMIT = 1048576;
+
+// The longest relative expiry, 30 days in seconds; memcached reads larger
+// numbers as Unix times.
+const RELATIVE_LIMIT = 2592000;
+
+// The largest client flags value: flags are an unsigned 32-bit number.
+const FLAGS_LIMIT = 4294967295;
+
+// The largest counter and step: counters are unsigned 64-bit numbers.
+const COUNTER_LIMIT = 18446744073709551615;
+
+// What went wrong. The case tells whether the command reached the server;
+// no case carries a password or a value, and keys are never quoted.
+enum MemcachedError is Error = (
+    // A Client setting is out of range; nothing was sent.
+    invalid_config(message is string),
+    // A key is empty or longer than 250 bytes as sent (a key with spaces or
+    // control characters travels base64-encoded, so at most 186 bytes);
+    // nothing was sent.
+    invalid_key(message is string),
+    // An expiry, flags value or counter step is out of range; nothing was
+    // sent.
+    invalid_argument(message is string),
+    // A value is larger than value_limit; nothing was sent.
+    value_too_large(size is int, limit is int),
+    // No connection: refused, unreachable, unknown host, or connect_timeout;
+    // the command was not sent.
+    connect_failed(message is string),
+    // The server refused the username and password, or wants credentials
+    // that were not given; the command was not sent.
+    auth_failed(message is string),
+    // The client is closed; the command was not sent.
+    closed,
+    // No complete reply within command_timeout. The command may have run;
+    // the connection was dropped.
+    timeout,
+    // The connection broke, or the client was closed, while the command ran.
+    // The command may have run; the connection was dropped.
+    disconnected(message is string),
+    // The server refused to store a value larger than its item size limit.
+    // Nothing was stored, and memcached removed the item the key held.
+    item_too_large,
+    // increment or decrement of a value that is not a decimal number;
+    // nothing changed.
+    not_numeric,
+    // Any other SERVER_ERROR, such as out of memory: the command failed on
+    // the server; the connection stays open.
+    server(message is string),
+    // CLIENT_ERROR or ERROR: the server did not accept the command. Nothing
+    // ran; the connection was dropped.
+    rejected(message is string),
+    // A reply the protocol does not allow. The command may have run; the
+    // connection was dropped.
+    unexpected_reply(message is string),
+    // Item.string() of a value that is not UTF-8; offset is the first bad
+    // byte.
+    not_utf8(offset is int),
+    // A native failure this version does not know.
+    failed(code is string, message is string)
+);
+
+// When an item expires.
+enum Expiry = (
+    // Never (exptime 0); the item may still be evicted.
+    never,
+    // After span, whole seconds from 1 second to 30 days, counted by the
+    // server's clock.
+    after(span is Duration),
+    // At moment, a Unix time rounded up to the second and compared with the
+    // server's clock; a moment already past expires the item at once.
+    at(moment is Instant)
+);
+
+// The answer of check_and_set.
+enum CasOutcome = (
+    // The value was stored.
+    stored,
+    // Not stored: the item changed since it was read (EXISTS).
+    changed,
+    // Not stored: the item is gone (NOT_FOUND).
+    missing
+);
+
+// An item read from the server: its key, value, client flags and CAS
+// version.
+object Item {
+    has key is string;
+    has data is @byte;
+    has flags is int;
+    has version is int;
+
+    // An item as the server sent it.
+    Item(key is string, data is @byte, flags is int, version is int) {
+        self.key = key;
+        self.data = data;
+        self.flags = flags;
+        self.version = version;
+    }
+
+    // The key.
+    key() is string {
+        key;
+    }
+
+    // The value, byte for byte.
+    bytes() is @byte {
+        data;
+    }
+
+    // The value as UTF-8 text; not_utf8 when it is not.
+    string() is string {
+        try {
+            Utf8Decoded(data).string();
+        }
+        catch InvalidUtf8.at(offset) {
+            throw MemcachedError.not_utf8(offset);
+        }
+    }
+
+    // The 32-bit client flags stored with the value.
+    flags() is int {
+        flags;
+    }
+
+    // The CAS version: it changes whenever the item does.
+    cas() is int {
+        version;
+    }
+
+    test "a value is bytes and text" {
+        let item = Item(key: "k", data: Utf8Encoded("caf\u{e9}").bytes(), flags: 7, version: 3);
+        test.is(item.string(), "caf\u{e9}");
+        test.is(item.bytes().size(), 5);
+        test.is(item.flags(), 7);
+        test.is(item.cas(), 3);
+        test.is(item.key(), "k");
+        let binary = Item(key: "k", data: [byte(104), byte(255)], flags: 0, version: 1);
+        test.is(
+            test.throws(MemcachedError) {
+                binary.string();
+            },
+            MemcachedError.not_utf8(1)
+        );
+    }
+}
+
+// A memcached server and how to talk to it. Nothing connects until the first
+// command or connect(); the client is closed by close() or when its scope
+// ends.
+object Client does Closing {
+    has state is mn.Connection;
+    has value_limit is int;
+    has open is Atomic<bool>;
+
+    // A client of host:port. username and password authenticate to a server
+    // started with an authentication file (-Y); both or neither.
+    // connect_timeout bounds resolving, connecting and authenticating;
+    // command_timeout bounds each command from its first byte sent to its
+    // last byte read. value_limit is the largest value sent, memcached's item
+    // size limit (-I, 1 MiB by default). invalid_config when a setting is out
+    // of range.
+    Client(
+        host is string = "localhost",
+        port is int = 11211,
+        username is string = "",
+        password is string = "",
+        connect_timeout is Duration = Duration(seconds: 5.rat()),
+        command_timeout is Duration = Duration(seconds: 5.rat()),
+        value_limit is int = ITEM_LIMIT
+    ) {
+        confirm (username == "") == (password == "")
+            else throw MemcachedError.invalid_config("username and password go together");
+        let connect_ms = McMillis(connect_timeout).count();
+        let command_ms = McMillis(command_timeout).count();
+        confirm connect_ms > 0 && command_ms > 0
+            else throw MemcachedError.invalid_config(
+                "connect_timeout and command_timeout must be positive"
+            );
+        let user = if username == "": Maybe<string>.none else: Maybe.some(username);
+        let secret = if password == "": Maybe<@byte>.none else: Maybe.some(
+            Utf8Encoded(password).bytes()
+        );
+        state = try {
+            mn.open(host, port, user, secret, connect_ms, command_ms, value_limit);
+        }
+        catch failure is NativeFailure {
+            throw McFailure(failure: failure).error();
+        };
+        self.value_limit = value_limit;
+        open = Atomic(true);
+    }
+
+    // Connects now unless connected, so that a wrong address or password
+    // shows here rather than at the first command; the server's version, such
+    // as "1.6.41".
+    async connect() is string {
+        try {
+            await mn.connect(state);
+        }
+        catch failure is NativeFailure {
+            throw McFailure(failure: failure).error();
+        }
+    }
+
+    // The item under key; none on a miss. An empty value is an item, not a
+    // miss.
+    async get(key is string) is Maybe<Item> {
+        let parts = try {
+            await mn.get(state, Utf8Encoded(key).bytes(), -1);
+        }
+        catch failure is NativeFailure {
+            throw McFailure(failure: failure).error();
+        };
+        McParts(parts: parts).item(key);
+    }
+
+    // The items found under keys, by key, in one round trip; missing keys
+    // have no entry.
+    async get_many(keys is @string) is %string:Item {
+        let distinct = keys.reduce(@string()) -> all, key {
+            if all.contains(key) {
+                all;
+            }
+            else {
+                all + [key];
+            }
+        };
+        let found is %string:Item = [:];
+        if distinct.size() == 0 {
+            return found;
+        }
+        let encoded = distinct.map() -> key {
+            Utf8Encoded(key).bytes();
+        };
+        let parts = try {
+            await mn.get_many(state, encoded);
+        }
+        catch failure is NativeFailure {
+            throw McFailure(failure: failure).error();
+        };
+        McParts(parts: parts).items(distinct);
+    }
+
+    // The item under key with its expiry reset to expiry; none on a miss.
+    async get_and_touch(key is string, expiry is Expiry) is Maybe<Item> {
+        let parts = try {
+            await mn.get(state, Utf8Encoded(key).bytes(), McExpiry(expiry).seconds());
+        }
+        catch failure is NativeFailure {
+            throw McFailure(failure: failure).error();
+        };
+        McParts(parts: parts).item(key);
+    }
+
+    // Stores value under key, whatever was there.
+    async set(
+        key is string,
+        value is @byte,
+        expiry is Expiry = Expiry.never,
+        flags is int = 0
+    ) is void {
+        let answer = await self.stored(
+            0,
+            key,
+            value,
+            McExpiry(expiry).seconds(),
+            flags,
+            Maybe<int>.none
+        );
+        confirm answer == 0 else throw MemcachedError.unexpected_reply("set was not stored");
+    }
+
+    // Stores text under key as UTF-8, whatever was there.
+    async set(
+        key is string,
+        value is string,
+        expiry is Expiry = Expiry.never,
+        flags is int = 0
+    ) is void {
+        await self.set(key: key, value: Utf8Encoded(value).bytes(), expiry: expiry, flags: flags);
+    }
+
+    // Stores value only if key holds nothing; false when it does.
+    async add(
+        key is string,
+        value is @byte,
+        expiry is Expiry = Expiry.never,
+        flags is int = 0
+    ) is bool {
+        await self.stored(1, key, value, McExpiry(expiry).seconds(), flags, Maybe<int>.none) == 0;
+    }
+
+    // Stores text only if key holds nothing; false when it does.
+    async add(
+        key is string,
+        value is string,
+        expiry is Expiry = Expiry.never,
+        flags is int = 0
+    ) is bool {
+        await self.add(key: key, value: Utf8Encoded(value).bytes(), expiry: expiry, flags: flags);
+    }
+
+    // Stores value only if key holds an item; false when it does not.
+    async replace(
+        key is string,
+        value is @byte,
+        expiry is Expiry = Expiry.never,
+        flags is int = 0
+    ) is bool {
+        await self.stored(2, key, value, McExpiry(expiry).seconds(), flags, Maybe<int>.none) == 0;
+    }
+
+    // Stores text only if key holds an item; false when it does not.
+    async replace(
+        key is string,
+        value is string,
+        expiry is Expiry = Expiry.never,
+        flags is int = 0
+    ) is bool {
+        await self.replace(
+            key: key,
+            value: Utf8Encoded(value).bytes(),
+            expiry: expiry,
+            flags: flags
+        );
+    }
+
+    // Adds value after the item's bytes, keeping its flags and expiry; false
+    // when there is no item.
+    async append(key is string, value is @byte) is bool {
+        await self.stored(3, key, value, -1, 0, Maybe<int>.none) == 0;
+    }
+
+    // Adds text after the item's bytes; false when there is no item.
+    async append(key is string, value is string) is bool {
+        await self.append(key, Utf8Encoded(value).bytes());
+    }
+
+    // Puts value before the item's bytes, keeping its flags and expiry;
+    // false when there is no item.
+    async prepend(key is string, value is @byte) is bool {
+        await self.stored(4, key, value, -1, 0, Maybe<int>.none) == 0;
+    }
+
+    // Puts text before the item's bytes; false when there is no item.
+    async prepend(key is string, value is string) is bool {
+        await self.prepend(key, Utf8Encoded(value).bytes());
+    }
+
+    // Stores value under item's key only if the item has not changed since it
+    // was read (its CAS version still matches).
+    async check_and_set(
+        item is Item,
+        value is @byte,
+        expiry is Expiry = Expiry.never,
+        flags is int = 0
+    ) is CasOutcome {
+        let answer = await self.stored(
+            0,
+            item.key(),
+            value,
+            McExpiry(expiry).seconds(),
+            flags,
+            Maybe.some(item.cas())
+        );
+        match answer {
+            case 0: CasOutcome.stored;
+            case 2: CasOutcome.changed;
+            case 3: CasOutcome.missing;
+            case _: throw MemcachedError.unexpected_reply(
+                "check_and_set was neither stored nor refused"
+            );
+        }
+    }
+
+    // Stores text under item's key only if the item has not changed.
+    async check_and_set(
+        item is Item,
+        value is string,
+        expiry is Expiry = Expiry.never,
+        flags is int = 0
+    ) is CasOutcome {
+        await self.check_and_set(
+            item: item,
+            value: Utf8Encoded(value).bytes(),
+            expiry: expiry,
+            flags: flags
+        );
+    }
+
+    // Removes the item; false when there was none.
+    async delete(key is string) is bool {
+        try {
+            await mn.delete(state, Utf8Encoded(key).bytes());
+        }
+        catch failure is NativeFailure {
+            throw McFailure(failure: failure).error();
+        }
+    }
+
+    // Gives the item a new expiry; false when there is no item.
+    async touch(key is string, expiry is Expiry) is bool {
+        try {
+            await mn.touch(state, Utf8Encoded(key).bytes(), McExpiry(expiry).seconds());
+        }
+        catch failure is NativeFailure {
+            throw McFailure(failure: failure).error();
+        }
+    }
+
+    // Adds by to the decimal counter under key and answers the new value;
+    // none when there is no item. Counters are unsigned 64-bit and wrap past
+    // 2^64 - 1; not_numeric when the value is not a decimal number.
+    async increment(key is string, by is int = 1) is Maybe<int> {
+        await self.counted(key, false, by);
+    }
+
+    // Subtracts by from the counter, stopping at zero; none when there is no
+    // item.
+    async decrement(key is string, by is int = 1) is Maybe<int> {
+        await self.counted(key, true, by);
+    }
+
+    // Whether a connection is open now.
+    connected() is bool {
+        if !open.value() {
+            return false;
+        }
+        try {
+            mn.connected(state);
+        }
+        catch failure is NativeFailure {
+            throw McFailure(failure: failure).error();
+        }
+    }
+
+    // How many connections were opened, the first one included; 0 after
+    // close().
+    connects() is int {
+        if !open.value() {
+            return 0;
+        }
+        try {
+            mn.connects(state);
+        }
+        catch failure is NativeFailure {
+            throw McFailure(failure: failure).error();
+        }
+    }
+
+    // Whether close() was called.
+    closed() is bool {
+        !open.value();
+    }
+
+    // Closes the client at once: the connection is closed, a command still
+    // running fails with disconnected (its outcome unknown), and every later
+    // command throws closed. Closing again does nothing.
+    close() is void {
+        if open.compare_and_replace(expected: true, revised: false) {
+            mn.close(state);
+        }
+    }
+
+    destroy {
+        self.close();
+    }
+
+    hidden async stored(
+        mode is int,
+        key is string,
+        value is @byte,
+        ttl is int,
+        flags is int,
+        cas is Maybe<int>
+    ) is int {
+        confirm flags >= 0 && flags <= FLAGS_LIMIT
+            else throw MemcachedError.invalid_argument("flags must be 0 to 2^32 - 1");
+        confirm value.size() <= value_limit
+            else throw MemcachedError.value_too_large(value.size(), value_limit);
+        try {
+            await mn.store(state, mode, Utf8Encoded(key).bytes(), value, flags, ttl, cas);
+        }
+        catch failure is NativeFailure {
+            throw McFailure(failure: failure).error();
+        }
+    }
+
+    hidden async counted(key is string, decrement is bool, by is int) is Maybe<int> {
+        confirm by >= 0 && by <= COUNTER_LIMIT
+            else throw MemcachedError.invalid_argument("a counter step must be 0 to 2^64 - 1");
+        try {
+            await mn.count(state, Utf8Encoded(key).bytes(), decrement, by);
+        }
+        catch failure is NativeFailure {
+            throw McFailure(failure: failure).error();
+        }
+    }
+}
+
+// A duration as whole milliseconds, rounded up.
+hidden object McMillis {
+    has duration is Duration;
+
+    McMillis(duration is Duration) {
+        self.duration = duration;
+    }
+
+    count() is int {
+        let nanos = duration.nanoseconds();
+        if nanos <= 0 {
+            return 0;
+        }
+        int((nanos + 999999) / 1000000);
+    }
+}
+
+// An expiry as the exptime memcached takes: 0 for never, whole seconds up to
+// 30 days for after, a Unix time (rounded up to a second) for at.
+hidden object McExpiry {
+    has expiry is Expiry;
+
+    McExpiry(expiry is Expiry) {
+        self.expiry = expiry;
+    }
+
+    seconds() is int {
+        match expiry {
+            case Expiry.never: 0;
+            case Expiry.after(span) {
+                let exact = span::Span::seconds;
+                let whole = int(exact);
+                confirm whole.rat() == exact && whole >= 1 && whole <= RELATIVE_LIMIT
+                    else throw MemcachedError.invalid_argument(
+                        "Expiry.after takes whole seconds from 1 to 30 days; use Expiry.at for later times"
+                    );
+                whole;
+            }
+            case Expiry.at(moment) {
+                let exact = moment.unix_duration()::Span::seconds;
+                let whole = int(exact);
+                let rounded = if whole.rat() < exact: whole + 1 else: whole;
+                confirm rounded > RELATIVE_LIMIT && rounded <= FLAGS_LIMIT
+                    else throw MemcachedError.invalid_argument(
+                        "Expiry.at needs a time from 1970-01-31 to 2106"
+                    );
+                rounded;
+            }
+        }
+    }
+
+    test "expiry becomes exptime" {
+        test.is(McExpiry(Expiry.never).seconds(), 0);
+        test.is(McExpiry(Expiry.after(Duration(seconds: 60.rat()))).seconds(), 60);
+        test.is(
+            McExpiry(Expiry.after(Duration(seconds: RELATIVE_LIMIT.rat()))).seconds(),
+            RELATIVE_LIMIT
+        );
+        test.is(
+            McExpiry(Expiry.at(Instant(Duration(seconds: 1800000000.rat())))).seconds(),
+            1800000000
+        );
+        test.is(
+            McExpiry(Expiry.at(Instant(Duration(seconds: rat(3600000001, 2))))).seconds(),
+            1800000001
+        );
+        let refused = [
+            Expiry.after(Duration(seconds: 0.rat())),
+            Expiry.after(Duration(seconds: rat(3, 2))),
+            Expiry.after(Duration(seconds: (RELATIVE_LIMIT + 1).rat())),
+            Expiry.after(Duration(seconds: -5.rat())),
+            Expiry.at(Instant(Duration(seconds: 1000.rat()))),
+            Expiry.at(Instant(Duration(seconds: (FLAGS_LIMIT + 1).rat())))
+        ];
+        for refused -> expiry {
+            test.is(try? McExpiry(expiry).seconds(), Maybe<int>.none);
+        }
+    }
+}
+
+// The flattened answer of a get: [value, flags, cas] per item, decimals as
+// ASCII.
+hidden object McParts {
+    has parts is @@byte;
+
+    McParts(parts is @@byte) {
+        self.parts = parts;
+    }
+
+    // The one item of a get, none on a miss.
+    item(key is string) is Maybe<Item> {
+        if parts.size() == 0 {
+            return Maybe<Item>.none;
+        }
+        confirm parts.size() == 3
+            else throw MemcachedError.unexpected_reply("a get answer has the wrong shape");
+        Maybe.some(self.at(key, 0));
+    }
+
+    // The hits of a multi-get, each as index, value, flags, cas.
+    items(keys is @string) is %string:Item {
+        confirm parts.size() % 4 == 0
+            else throw MemcachedError.unexpected_reply("a get_many answer has the wrong shape");
+        let found is %string:Item = [:];
+        (0..int(parts.size() / 4)).reduce(found) -> map, group {
+            let index = self.decimal(group * 4);
+            let key = keys[index];
+            map + [key: self.at(key, group * 4 + 1)];
+        };
+    }
+
+    hidden at(key is string, start is int) is Item {
+        Item(
+            key: key,
+            data: parts[start],
+            flags: self.decimal(start + 1),
+            version: self.decimal(start + 2)
+        );
+    }
+
+    hidden decimal(index is int) is int {
+        try {
+            Number(Utf8Decoded(parts[index]).string()).int();
+        }
+        catch e is Error {
+            throw MemcachedError.unexpected_reply("a number in an answer is malformed");
+        }
+    }
+
+    test "answers become items" {
+        let one = McParts(
+            parts: [[byte(104), byte(105)], Utf8Encoded("7").bytes(), Utf8Encoded("42").bytes()]
+        );
+        test.is(
+            one.item("k"),
+            Maybe.some(Item(key: "k", data: [byte(104), byte(105)], flags: 7, version: 42))
+        );
+        let nothing is @@byte = [];
+        test.is(McParts(parts: nothing).item("k"), Maybe<Item>.none);
+        let many = McParts(parts: [
+            Utf8Encoded("1").bytes(),
+            @byte(),
+            Utf8Encoded("0").bytes(),
+            Utf8Encoded("9").bytes()
+        ]);
+        let found = many.items(["a", "b"]);
+        test.is(found.size(), 1);
+        test.is(found["b"].bytes().size(), 0);
+        test.is(found["b"].cas(), 9);
+    }
+}
+
+// A native failure as the MemcachedError it means.
+hidden object McFailure {
+    has failure is NativeFailure;
+
+    McFailure(:failure);
+
+    error() is MemcachedError {
+        let message = failure.message();
+        match failure.code() {
+            case "invalid_config": MemcachedError.invalid_config(message);
+            case "invalid_key": MemcachedError.invalid_key(message);
+            case "invalid_argument": MemcachedError.invalid_argument(message);
+            case "connect_failed": MemcachedError.connect_failed(message);
+            case "auth_failed": MemcachedError.auth_failed(message);
+            case "closed", "already_closed": MemcachedError.closed;
+            case "timeout": MemcachedError.timeout;
+            case "disconnected": MemcachedError.disconnected(message);
+            case "item_too_large": MemcachedError.item_too_large;
+            case "not_numeric": MemcachedError.not_numeric;
+            case "server": MemcachedError.server(message);
+            case "rejected": MemcachedError.rejected(message);
+            case "unexpected_reply": MemcachedError.unexpected_reply(message);
+            case _: MemcachedError.failed(failure.code(), message);
+        }
+    }
+}
