@@ -255,7 +255,8 @@ fn a_frozen_server_times_out_and_cancellation_is_prompt() {
     set(&session, &k, b"v");
     run(&pause);
     let started = Instant::now();
-    let timed_out = session.store(Mode::Set, &k, b"w".to_vec(), 0, None, None, &never);
+    // An append, not a set: a resend would append twice, which the value shows.
+    let timed_out = session.store(Mode::Append, &k, b"w".to_vec(), 0, None, None, &never);
     let waited = started.elapsed();
     let asked = AtomicBool::new(false);
     let started = Instant::now();
@@ -274,9 +275,10 @@ fn a_frozen_server_times_out_and_cancellation_is_prompt() {
     // cancellation ends that wait.
     assert_eq!(cancelled, Err(Error::Cancelled));
     assert!(cancel_wait < Duration::from_millis(800), "{cancel_wait:?}");
-    // The outcome of the timed-out set is unknown; nothing resent it.
+    // The outcome of the timed-out append is unknown: it ran once or not at
+    // all. A resend would leave "vww".
     let after = session.get(&k, None, &never).unwrap().unwrap();
-    assert!(after.value == b"v" || after.value == b"w");
+    assert!(after.value == b"v" || after.value == b"vw", "{:?}", String::from_utf8_lossy(&after.value));
     assert!(session.connects() >= 2);
 }
 

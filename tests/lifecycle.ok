@@ -182,7 +182,8 @@ async test "a frozen server: deadlines, cancellation and close are prompt, and n
     let timing = Elapsed();
     test.is(
         test.throws(MemcachedError) {
-            await client.set(key, "during");
+            // An append, not a set: a resend would append twice.
+            await client.append(key, "during");
         },
         MemcachedError.timeout
     );
@@ -253,9 +254,10 @@ async test "a frozen server: deadlines, cancellation and close are prompt, and n
 
     await live.ran("MEMCACHED_RESUME");
     await live.back();
-    // The timed-out set may or may not have run; it was never sent again.
+    // The timed-out append ran once or not at all; a resend would leave
+    // "beforeduringduring".
     let after = (await client.get(key) else throw MemcachedError.closed).string();
-    test.ok(after == "before" || after == "during");
+    test.ok(after == "before" || after == "beforeduring");
     test.ok(client.connects() >= 2);
 }
 
