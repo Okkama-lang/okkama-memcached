@@ -9,8 +9,7 @@ with a native extension (C ABI 1, Rust SDK `okkama-ext`) over the meta-protocol 
 Status: 0.1.0, work in progress on branch `work/memcached-package`. Not released, not tagged, not
 published to any registry.
 
-License: not chosen yet. The owner has not picked a license for this repository; until he does, no
-license is granted. Do not add one without his decision.
+License: MIT OR Apache-2.0, at your option; see [License](#license).
 
 ## Requirements and compatibility
 
@@ -446,3 +445,24 @@ token, no secrets ([runs](https://github.com/Okkama-lang/okkama-memcached/action
   of the server (shared client, close, authentication, connect failures) against the same
   memcached containers. The frozen-server and restart cases need Docker from inside the test and
   ran on macOS only.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
+
+The native library is built from `native/` and `core/` together with the Rust crates pinned in
+`native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
+distributes a built library has to follow them too. At the SDK revision this package currently
+builds against, the SDK crates (`okkama-ext`, `okkama-ext-abi`, `okkama-ext-macros`) are
+GPL-3.0-only; a distributed library that links them may have to meet GPL-3.0 terms until it is
+built against an SDK under MIT OR Apache-2.0.
