@@ -52,9 +52,9 @@ okkama-ext = { path = "/path/to/okkama/okkama-rs/crates/okkama-ext" }
 ```
 
 The SDK must have the `cancel: &Cancel` parameter of `#[native(blocking)]` (Okkama #1257). It is
-MIT OR Apache-2.0 from Okkama `c3d053465` (#1238; not public yet) on: use that revision or later.
+MIT OR Apache-2.0 from Okkama `31325422a` (#1238, Okkama PR #1342) on: use that revision or later.
 To build from the `.crate` files a release would publish instead of a checkout, run
-`python3 tools/sdk/check.py OUT --commit c3d053465` in the Okkama checkout, check the sha256 of
+`python3 tools/sdk/check.py OUT --commit 31325422a` in the Okkama checkout, check the sha256 of
 `OUT/pkg/crates/*.crate` (`okkama-ext-abi-0.1.0.crate`
 `c533945a0625fbe190828c546fcd93926c19a720cbaece9ae8633aafdd38da04`, `okkama-ext-macros-0.1.0.crate`
 `b1371e19eeb31fb8c5aaf4041851a30177547e755dd6796b9afdad059e141f2b`, `okkama-ext-0.1.0.crate`
@@ -471,6 +471,6 @@ any additional terms or conditions.
 The native library is built from `native/` and `core/` together with the Rust crates pinned in
 `native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
 distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
-`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from Okkama `c3d053465` (#1238) on;
+`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from Okkama `31325422a` (#1238) on;
 SDK revisions before it, such as d79ec7cc4, are GPL-3.0-only, and a distributed library built
 with one of those may have to meet GPL-3.0 terms.
