@@ -398,7 +398,9 @@ cargo test --manifest-path core/Cargo.toml --locked --test live -- --test-thread
 # pkg/memcached; blade sync, blade build, blade run (quickstart, output
 # compared), then tests/commands.ok and tests/lifecycle.ok through the
 # extension. okkama and blade 0.7.2 on PATH.
-OKKAMA_EXT_SDK=/path/to/okkama/okkama-rs/crates/okkama-ext scripts/okkama-tests.sh
+# The SDK packed from an Okkama checkout (all three .crate sha256, see CI):
+scripts/sdk-candidate.sh /path/to/okkama "$PWD/.test/sdk" NAME-VERSION.crate=SHA256...
+OKKAMA_SDK_CANDIDATE="$PWD/.test/sdk" scripts/okkama-tests.sh
 
 scripts/memcached-down.sh                 # stop them when done
 ```
@@ -428,9 +430,15 @@ token, no secrets ([runs](https://github.com/Okkama-lang/okkama-memcached/action
 - **core** (Ubuntu 24.04, x86_64): `rustfmt --check` (core and native glue), clippy `-D warnings`,
   `--locked` build, unit tests, live tests against memcached 1.6.41.
 - **extension**: builds the native extension, then `blade build`/`blade run` and the Okkama suites
-  in a clean project. **Blocked** by Okkama #1238: it needs `okkama-ext`, which is neither published
-  nor vendored here, so the job fails with that reason (never green) until the SDK is reachable
-  (repository variable `OKKAMA_EXT_SDK` = `git=URL,rev=REV`).
+  in a clean project. It needs `okkama-ext`, which is neither published nor vendored here:
+  the Okkama commit whose SDK crates it packs and the sha256 of all three (what Okkama's
+  `tools/sdk/check.py` prints for it) come together, as the `workflow_dispatch` inputs
+  `sdk_candidate` and `sdk_crate_sha256` or as the pin `OKKAMA_SDK_COMMIT`/`OKKAMA_SDK_SHA256`
+  (empty today); one without the other fails the run. The job packs the SDK on the runner
+  (`scripts/sdk-candidate.sh`, every `.crate` checked), builds against it through Cargo source
+  replacement with `--locked` and an empty `CARGO_HOME`, and runs the Blade build and run and the
+  Okkama tests. With neither and the SDK not on crates.io it **fails on purpose with `BLOCKED`**
+  (Okkama-lang/okkama#1238); it never shows a skipped integration as green.
 
 ## Platforms
 
