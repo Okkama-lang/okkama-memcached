@@ -11,16 +11,20 @@
 #  3. every tests/*.ok suite with `okkama run -t --ext` on the library Blade
 #     built (lifecycle.ok last: it freezes and restarts the server).
 #
-# Needs okkama and blade 0.7.2 on PATH, Rust, the servers of
-# scripts/memcached-up.sh, and the Okkama Rust SDK: until okkama-ext is
-# published (Okkama #1238), OKKAMA_EXT_SDK must name an okkama-ext crate
-# directory (or git=URL,rev=REV once the SDK is in a public repository); it
-# is wired in with [patch.crates-io] in the generated project's
-# .cargo/config.toml, never in this repository. Without it the script stops
-# after step 1 with BLOCKED (exit 3).
+# Needs okkama and blade 0.7.5 on PATH, Rust, the servers of
+# scripts/memcached-up.sh, and the Okkama Rust SDK. OKKAMA_SDK_PUBLISHED=1
+# takes okkama-ext 0.1.0 from crates.io. For an unreleased SDK instead,
+# OKKAMA_SDK_CANDIDATE names an OUT_DIR of
+# scripts/sdk-candidate.sh (the SDK packed like a release, plus the crates of
+# native/Cargo.lock). Its config.toml, which replaces crates.io with that
+# directory, becomes the generated project's .cargo/config.toml, never part of
+# this repository; native/Cargo.toml keeps okkama-ext = "0.1.0" and the build
+# stays --locked. With neither the script stops after step 1 with BLOCKED
+# (exit 3).
 #
 #     . scripts/test-env.sh && scripts/memcached-up.sh
-#     OKKAMA_EXT_SDK=/path/to/okkama-ext scripts/okkama-tests.sh
+#     scripts/sdk-candidate.sh /path/to/okkama "$PWD/.test/sdk" NAME-VERSION.crate=SHA256...
+#     OKKAMA_SDK_CANDIDATE="$PWD/.test/sdk" scripts/okkama-tests.sh
 #
 # OKKAMA_MEMCACHED_CHECK_ONLY=1 stops after step 1 and type-checks the
 # quickstart and the suites against pkg/memcached (no Cargo, no SDK, no
@@ -68,20 +72,16 @@ if [[ "${OKKAMA_MEMCACHED_CHECK_ONLY:-}" == 1 ]]; then
     echo "compiled against pkg/memcached (native build not attempted)"
     exit 0
 fi
-if [[ -z "${OKKAMA_EXT_SDK:-}" ]]; then
-    echo "BLOCKED: the Okkama Rust SDK (okkama-ext 0.1.0) is not published (Okkama-lang/okkama#1238)" >&2
-    echo "BLOCKED: and not in a public repository, so the native extension cannot be built here." >&2
-    echo "BLOCKED: set OKKAMA_EXT_SDK to an okkama-ext crate directory to build and run." >&2
+if [[ -n "${OKKAMA_SDK_CANDIDATE:-}" ]]; then
+    mkdir -p .cargo
+    cp "$OKKAMA_SDK_CANDIDATE/config.toml" .cargo/config.toml
+    echo "== SDK candidate packed locally: $OKKAMA_SDK_CANDIDATE"
+elif [[ "${OKKAMA_SDK_PUBLISHED:-0}" != "1" ]]; then
+    echo "BLOCKED: no Okkama Rust SDK named, so the native extension is not built. Set" >&2
+    echo "BLOCKED: OKKAMA_SDK_PUBLISHED=1 for okkama-ext 0.1.0 from crates.io, or" >&2
+    echo "BLOCKED: OKKAMA_SDK_CANDIDATE to the output of scripts/sdk-candidate.sh." >&2
     exit 3
 fi
-mkdir -p .cargo
-case "$OKKAMA_EXT_SDK" in
-    git=*)
-        url="${OKKAMA_EXT_SDK#git=}"; rev="${url#*,rev=}"; url="${url%%,rev=*}"
-        printf '[patch.crates-io]\nokkama-ext = { git = "%s", rev = "%s" }\n' "$url" "$rev" > .cargo/config.toml ;;
-    *)
-        printf '[patch.crates-io]\nokkama-ext = { path = "%s" }\n' "$OKKAMA_EXT_SDK" > .cargo/config.toml ;;
-esac
 
 echo "== blade build"
 blade build

@@ -10,7 +10,7 @@
 #  4. a clean Blade project with a copy of this repository as pkg/memcached:
 #     blade sync, then okkama check of the quickstart and the suites.
 #
-# Needs okkama and blade (0.7.2) on PATH, rsync and python3.
+# Needs okkama and blade (0.7.5) on PATH, rsync and python3.
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$here"
