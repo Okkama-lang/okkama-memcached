@@ -1,0 +1,62 @@
+module memcached/native;
+
+// The native surface of okkama-memcached (Rust, C ABI 1). Use the wrapper
+// module memcached instead: it owns release and maps failures to
+// MemcachedError.
+
+// One client: a session with at most one connection; Client owns its release.
+native object Connection;
+
+// A client of host:port; nothing connects yet. Failures: invalid_config.
+native open(
+    host is string,
+    port is int,
+    username is Maybe<string>,
+    password is Maybe<@byte>,
+    connect_ms is int,
+    command_ms is int,
+    value_limit is int
+) is Connection;
+
+// Connects unless connected, on the blocking pool; the server's version.
+native async connect(connection is Connection) is string;
+
+// The item under key as [value, flags, cas] (decimals), [] on a miss; ttl >= 0 also sets its expiry.
+native async get(connection is Connection, key is @byte, ttl is int) is @@byte;
+
+// The hits among keys in one round trip, flattened: index, value, flags, cas.
+native async get_many(connection is Connection, keys is @@byte) is @@byte;
+
+// Stores by mode (0 set, 1 add, 2 replace, 3 append, 4 prepend); 0 stored, 1 not stored, 2 exists, 3 not found.
+native async store(
+    connection is Connection,
+    mode is int,
+    key is @byte,
+    value is @byte,
+    flags is int,
+    ttl is int,
+    cas is Maybe<int>
+) is int;
+
+// Removes the item; false when there was none.
+native async delete(connection is Connection, key is @byte) is bool;
+
+// Sets the item's expiry; false when there is no item.
+native async touch(connection is Connection, key is @byte, ttl is int) is bool;
+
+// Adds delta to the counter (or subtracts it); the new value, none when there is no item.
+native async count(
+    connection is Connection,
+    key is @byte,
+    decrement is bool,
+    delta is int
+) is Maybe<int>;
+
+// Whether a connection is held now.
+native connected(connection is Connection) is bool;
+
+// How many connections were opened.
+native connects(connection is Connection) is int;
+
+// Closes the client and releases the handle at once.
+native close(connection is Connection) is void;

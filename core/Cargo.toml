@@ -1,0 +1,16 @@
+[package]
+name = "okkama-memcached-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Memcached session logic for the okkama-memcached package: configuration, connection lifecycle, cancellation and error classification over the meta-protocol layer of the memcache crate. No Okkama SDK code."
+
+[dependencies]
+# Only the meta-protocol layer (memcache::exp: MetaConnection, build_*/parse_*)
+# is used. Default features off: no OpenSSL (the crate's TLS is the legacy
+# client's only), no tokio.
+memcache = { version = "=0.21.0", default-features = false }
+
+[workspace]

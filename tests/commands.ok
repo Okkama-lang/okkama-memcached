@@ -1,0 +1,316 @@
+module suite/commands;
+
+import "src/memcached" take Client, Item, Expiry, CasOutcome, MemcachedError;
+import "os/environment" take Environment;
+import "time/clock" take SystemClock, Now;
+import "time/duration" take Duration;
+
+// Every command against a live memcached (scripts/memcached-up.sh), through
+// the native extension: okkama run -t --ext LIBRARY tests/commands.ok, with
+// MEMCACHED_HOST and MEMCACHED_PORT set.
+
+// The live server and keys no other run uses.
+object Live {
+    has stamp is string;
+
+    // Keys stamped with the time of this run.
+    Live() {
+        stamp = Now().instant().unix_duration().nanoseconds().string();
+    }
+
+    // A client of the plain server.
+    client() is Client {
+        let env = Environment();
+        Client(
+            host: env.maybe("MEMCACHED_HOST").text() else "127.0.0.1",
+            port: env.int("MEMCACHED_PORT"),
+            command_timeout: Duration(seconds: 2.rat())
+        );
+    }
+
+    // A key of this run.
+    key(name is string) is string {
+        "suite:" + name + ":" + stamp;
+    }
+}
+
+async test "set and get keep the value, the flags and a CAS version" {
+    let live = Live();
+    let client = live.client();
+    test.ok((await client.connect()).starts_with("1."));
+    await client.set(key: live.key("a"), value: "hello", flags: 42);
+    match await client.get(live.key("a")) {
+        case Maybe.some(item) {
+            test.is(item.string(), "hello");
+            test.is(item.flags(), 42);
+            test.is(item.key(), live.key("a"));
+            test.ok(item.cas() > 0);
+        }
+        case Maybe.none {
+            test.fail("the item is missing");
+        }
+    }
+    test.is(client.connects(), 1);
+    test.ok(client.connected());
+}
+
+async test "a miss is not an empty value" {
+    let live = Live();
+    let client = live.client();
+    await client.set(live.key("empty"), "");
+    match await client.get(live.key("empty")) {
+        case Maybe.some(item): test.is(item.bytes().size(), 0);
+        case Maybe.none: test.fail("an empty value read as a miss");
+    }
+    test.is(await client.get(live.key("never-set")), Maybe<Item>.none);
+}
+
+async test "values are binary and keys may hold spaces and non-ASCII text" {
+    let live = Live();
+    let client = live.client();
+    let binary = (0..256).map() -> n {
+        byte(n);
+    } + [byte(13), byte(10), byte(0)];
+    await client.set(key: live.key("binary"), value: binary, flags: 4294967295);
+    let item = await client.get(live.key("binary")) else throw MemcachedError.closed;
+    test.is(item.bytes(), binary);
+    test.is(item.flags(), 4294967295);
+    test.is(
+        test.throws(MemcachedError) {
+            item.string();
+        },
+        MemcachedError.not_utf8(128)
+    );
+    let spaced = live.key("with space\tand tab");
+    await client.set(spaced, "spaced");
+    test.is((await client.get(spaced) else item).string(), "spaced");
+    let unicode = live.key("caf\u{e9}");
+    await client.set(unicode, "\u{e9}t\u{e9}");
+    test.is((await client.get(unicode) else item).string(), "\u{e9}t\u{e9}");
+}
+
+async test "add, replace, append and prepend obey their conditions" {
+    let live = Live();
+    let client = live.client();
+    let key = live.key("conditions");
+    test.is(await client.replace(key, "x"), false);
+    test.is(await client.append(key, "x"), false);
+    test.is(await client.add(key: key, value: "one", flags: 7), true);
+    test.is(await client.add(key, "two"), false);
+    test.is(await client.replace(key: key, value: "two", flags: 9), true);
+    test.is(await client.append(key, ">"), true);
+    test.is(await client.prepend(key, [byte(60)]), true);
+    let item = await client.get(key) else throw MemcachedError.closed;
+    test.is(item.string(), "<two>");
+    test.is(item.flags(), 9);
+    test.is(await client.delete(key), true);
+    test.is(await client.delete(key), false);
+    test.is(await client.get(key), Maybe<Item>.none);
+}
+
+async test "check_and_set stores, sees a change and sees a removal" {
+    let live = Live();
+    let client = live.client();
+    let other = live.client();
+    let key = live.key("cas");
+    await client.set(key, "1");
+    let read = await client.get(key) else throw MemcachedError.closed;
+    test.is(await client.check_and_set(item: read, value: "2"), CasOutcome.stored);
+    test.is(await client.check_and_set(item: read, value: "3"), CasOutcome.changed);
+    let fresh = await client.get(key) else throw MemcachedError.closed;
+    test.isnt(fresh.cas(), read.cas());
+    await other.set(key, "changed elsewhere");
+    test.is(await client.check_and_set(item: fresh, value: "4"), CasOutcome.changed);
+    test.is(await other.delete(key), true);
+    test.is(await client.check_and_set(item: fresh, value: "5"), CasOutcome.missing);
+    test.is(await client.get(key), Maybe<Item>.none);
+}
+
+async test "counters count, wrap, stop at zero and refuse text" {
+    let live = Live();
+    let client = live.client();
+    let key = live.key("counter");
+    test.is(await client.increment(key), Maybe<int>.none);
+    await client.set(key, "10");
+    test.is(await client.increment(key, 5), Maybe.some(15));
+    test.is(await client.decrement(key: key, by: 100), Maybe.some(0));
+    await client.set(key, "18446744073709551615");
+    test.is(await client.increment(key, 2), Maybe.some(1));
+    let text = live.key("text");
+    await client.set(text, "abc");
+    test.is(
+        test.throws(MemcachedError) {
+            await client.increment(text);
+        },
+        MemcachedError.not_numeric
+    );
+    test.is(
+        test.throws(MemcachedError) {
+            await client.decrement(text);
+        },
+        MemcachedError.not_numeric
+    );
+    test.is((await client.get(text) else throw MemcachedError.closed).string(), "abc");
+    test.is(client.connects(), 1);
+}
+
+async test "get_many answers hits by key in one round trip" {
+    let live = Live();
+    let client = live.client();
+    let keys = (0..120).map() -> n {
+        live.key("many" + n.string());
+    };
+    for 0..120 -> n {
+        if n % 3 != 0 {
+            await client.set(keys[n], "v" + n.string());
+        }
+    }
+    let found = await client.get_many(keys + [keys[1], keys[2]]);
+    test.is(found.size(), 80);
+    test.is(found[keys[1]].string(), "v1");
+    test.is(found.has(keys[3]), false);
+    let no_keys is @string = [];
+    test.is((await client.get_many(no_keys)).size(), 0);
+}
+
+async test "relative and absolute expiry, touch and get_and_touch" {
+    let live = Live();
+    let client = live.client();
+    let clock = SystemClock();
+    let second = Duration(seconds: 1.rat());
+    await client.set(key: live.key("relative"), value: "r", expiry: Expiry.after(second));
+    await client.set(
+        key: live.key("absolute"),
+        value: "a",
+        expiry: Expiry.at(Now().instant().plus(Duration(seconds: 2.rat())))
+    );
+    await client.set(key: live.key("touched"), value: "t", expiry: Expiry.after(second));
+    await client.set(key: live.key("kept"), value: "k", expiry: Expiry.after(second));
+    test.is(
+        await client.touch(live.key("touched"), Expiry.after(Duration(seconds: 60.rat()))),
+        true
+    );
+    test.ok((await client.get_and_touch(live.key("kept"), Expiry.never)) != Maybe<Item>.none);
+    test.is(await client.touch(live.key("missing"), Expiry.never), false);
+    await clock.wait(Duration(seconds: rat(45, 10)));
+    test.is(await client.get(live.key("relative")), Maybe<Item>.none);
+    test.is(await client.get(live.key("absolute")), Maybe<Item>.none);
+    test.ok((await client.get(live.key("touched"))) != Maybe<Item>.none);
+    test.ok((await client.get(live.key("kept"))) != Maybe<Item>.none);
+    await client.set(
+        key: live.key("past"),
+        value: "p",
+        expiry: Expiry.at(Now().instant().minus(Duration(seconds: 3600.rat())))
+    );
+    test.is(await client.get(live.key("past")), Maybe<Item>.none);
+}
+
+async test "values near the item size limit" {
+    let live = Live();
+    let env = Environment();
+    let client = Client(
+        host: env.maybe("MEMCACHED_HOST").text() else "127.0.0.1",
+        port: env.int("MEMCACHED_PORT"),
+        value_limit: 4194304
+    );
+    let key = live.key("large");
+    let fits = (0..1048064).map() -> n {
+        byte(n % 251);
+    };
+    await client.set(key, fits);
+    test.is((await client.get(key) else throw MemcachedError.closed).bytes(), fits);
+    let over = (0..1048577).map() -> n {
+        byte(7);
+    };
+    test.is(
+        test.throws(MemcachedError) {
+            await client.set(key, over);
+        },
+        MemcachedError.item_too_large
+    );
+    test.is(await client.get(key), Maybe<Item>.none);
+    await client.set(key, "after");
+    test.is((await client.get(key) else throw MemcachedError.closed).string(), "after");
+    test.is(client.connects(), 1);
+    let limited = live.client();
+    test.is(
+        test.throws(MemcachedError) {
+            await limited.set(key, over);
+        },
+        MemcachedError.value_too_large(1048577, 1048576)
+    );
+    test.is(limited.connects(), 0);
+}
+
+async test "invalid input is refused before anything is sent" {
+    let live = Live();
+    let client = live.client();
+    let long = (0..251).reduce("") -> text, _ {
+        text + "k";
+    };
+    test.is(
+        test.throws(MemcachedError) {
+            await client.get(long);
+        }.text().starts_with("MemcachedError.invalid_key"),
+        true
+    );
+    test.is(
+        test.throws(MemcachedError) {
+            await client.get("");
+        }.text().starts_with("MemcachedError.invalid_key"),
+        true
+    );
+    test.is(
+        test.throws(MemcachedError) {
+            await client.set(key: "k", value: "v", flags: -1);
+        },
+        MemcachedError.invalid_argument("flags must be 0 to 2^32 - 1")
+    );
+    test.is(
+        test.throws(MemcachedError) {
+            await client.set(
+                key: "k",
+                value: "v",
+                expiry: Expiry.after(Duration(seconds: rat(1, 2)))
+            );
+        }.text().starts_with("MemcachedError.invalid_argument"),
+        true
+    );
+    test.is(
+        test.throws(MemcachedError) {
+            await client.increment("k", -1);
+        }.text().starts_with("MemcachedError.invalid_argument"),
+        true
+    );
+    test.is(client.connects(), 0);
+    test.is(
+        test.throws(MemcachedError) {
+            Client(port: 0);
+        },
+        MemcachedError.invalid_config("port must be 1..65535")
+    );
+    test.is(
+        test.throws(MemcachedError) {
+            Client(host: "");
+        }.text().starts_with("MemcachedError.invalid_config"),
+        true
+    );
+    test.is(
+        test.throws(MemcachedError) {
+            Client(username: "app");
+        }.text().starts_with("MemcachedError.invalid_config"),
+        true
+    );
+    test.is(
+        test.throws(MemcachedError) {
+            Client(username: "a b", password: "x");
+        }.text().starts_with("MemcachedError.invalid_config"),
+        true
+    );
+    test.is(
+        test.throws(MemcachedError) {
+            Client(value_limit: 0);
+        }.text().starts_with("MemcachedError.invalid_config"),
+        true
+    );
+}
