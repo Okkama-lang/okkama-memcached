@@ -11,16 +11,16 @@
 #  3. every tests/*.ok suite with `okkama run -t --ext` on the library Blade
 #     built (lifecycle.ok last: it freezes and restarts the server).
 #
-# Needs okkama and blade 0.7.2 on PATH, Rust, the servers of
-# scripts/memcached-up.sh, and the Okkama Rust SDK: until okkama-ext is
-# published (Okkama #1238), OKKAMA_SDK_CANDIDATE must name an OUT_DIR of
+# Needs okkama and blade 0.7.5 on PATH, Rust, the servers of
+# scripts/memcached-up.sh, and the Okkama Rust SDK. OKKAMA_SDK_PUBLISHED=1
+# takes okkama-ext 0.1.0 from crates.io. For an unreleased SDK instead,
+# OKKAMA_SDK_CANDIDATE names an OUT_DIR of
 # scripts/sdk-candidate.sh (the SDK packed like a release, plus the crates of
 # native/Cargo.lock). Its config.toml, which replaces crates.io with that
 # directory, becomes the generated project's .cargo/config.toml, never part of
 # this repository; native/Cargo.toml keeps okkama-ext = "0.1.0" and the build
-# stays --locked. OKKAMA_SDK_PUBLISHED=1 says the SDK is on crates.io and
-# Cargo needs no help. With neither the script stops after step 1 with
-# BLOCKED (exit 3).
+# stays --locked. With neither the script stops after step 1 with BLOCKED
+# (exit 3).
 #
 #     . scripts/test-env.sh && scripts/memcached-up.sh
 #     scripts/sdk-candidate.sh /path/to/okkama "$PWD/.test/sdk" NAME-VERSION.crate=SHA256...
@@ -77,9 +77,9 @@ if [[ -n "${OKKAMA_SDK_CANDIDATE:-}" ]]; then
     cp "$OKKAMA_SDK_CANDIDATE/config.toml" .cargo/config.toml
     echo "== SDK candidate packed locally: $OKKAMA_SDK_CANDIDATE"
 elif [[ "${OKKAMA_SDK_PUBLISHED:-0}" != "1" ]]; then
-    echo "BLOCKED: the Okkama Rust SDK (okkama-ext 0.1.0) is not published (Okkama-lang/okkama#1238)," >&2
-    echo "BLOCKED: so the native extension cannot be built here. Pack a candidate with" >&2
-    echo "BLOCKED: scripts/sdk-candidate.sh and set OKKAMA_SDK_CANDIDATE to its output." >&2
+    echo "BLOCKED: no Okkama Rust SDK named, so the native extension is not built. Set" >&2
+    echo "BLOCKED: OKKAMA_SDK_PUBLISHED=1 for okkama-ext 0.1.0 from crates.io, or" >&2
+    echo "BLOCKED: OKKAMA_SDK_CANDIDATE to the output of scripts/sdk-candidate.sh." >&2
     exit 3
 fi
 
