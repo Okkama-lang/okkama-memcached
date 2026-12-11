@@ -9,14 +9,15 @@ with a native extension (C ABI 1, Rust SDK `okkama-ext`) over the meta-protocol 
 Status: 0.1.0, work in progress on branch `work/memcached-package`. Not released, not tagged, not
 published to any registry.
 
-License: MIT OR Apache-2.0, at your option; see [License](#license).
+License: not chosen yet. The owner has not picked a license for this repository; until he does, no
+license is granted. Do not add one without his decision.
 
 ## Requirements and compatibility
 
 | Component | Version | Notes |
 |---|---|---|
-| Okkama / Blade | 0.7.2 (released archives, sha256 checked) | `blade build/run` with `[native]`, `okkama run --ext` |
-| Okkama Rust SDK | `okkama-ext` 0.1.0, ABI 1, with the cancellation flag of Okkama #1257 | **not published yet**, see [Install](#install) |
+| Okkama / Blade | 0.7.5 (released archives, sha256 checked) | `blade build/run` with `[native]`, `okkama run --ext` |
+| Okkama Rust SDK | `okkama-ext` 0.1.0, ABI 1, with the cancellation flag of Okkama #1257 | from crates.io; `native/Cargo.lock` pins its checksum |
 | Rust | 1.97 or later (edition 2024) | builds the extension through Blade |
 | `memcache` crate | 0.21.0 (pinned, MIT), default features off | only `memcache::exp`: `MetaConnection`, `build_*`, `parse_meta_result` |
 | memcached | 1.6.41 (tested, image pinned by digest) | the meta protocol needs memcached 1.6 or later |
@@ -24,7 +25,7 @@ License: MIT OR Apache-2.0, at your option; see [License](#license).
 | Platform | Okkama side (check, module tests, Blade sync) | Rust core (unit + live tests) | Extension, `blade build/run`, Okkama suites |
 |---|---|---|---|
 | macOS arm64 | verified locally | verified locally | verified locally |
-| Linux x86_64 | CI | CI | **blocked in CI** by the unpublished SDK (see [CI](#ci)); verified locally under emulation (see [Platforms](#platforms)) |
+| Linux x86_64 | CI | CI | CI (native x86_64 runner) |
 
 ## Install
 
@@ -42,26 +43,8 @@ allow = ["memcached"]
 `blade sync` installs it into `pkg/memcached`; `blade build` compiles the extension with
 `cargo build --release --locked` (a Rust toolchain is required) and `blade run` loads it.
 
-**Until the SDK is published.** `native/Cargo.toml` asks for `okkama-ext = "0.1.0"` as it will be on
-crates.io. Point Cargo at an SDK copy in your project's `.cargo/config.toml` (outside this
-repository; nothing here refers to a local path):
-
-```toml
-[patch.crates-io]
-okkama-ext = { path = "/path/to/okkama/okkama-rs/crates/okkama-ext" }
-```
-
-The SDK must have the `cancel: &Cancel` parameter of `#[native(blocking)]` (Okkama #1257). It is
-MIT OR Apache-2.0 from Okkama `31325422a` (#1238, Okkama PR #1342) on: use that revision or later.
-To build from the `.crate` files a release would publish instead of a checkout, run
-`python3 tools/sdk/check.py OUT --commit 31325422a` in the Okkama checkout, check the sha256 of
-`OUT/pkg/crates/*.crate` (`okkama-ext-abi-0.1.0.crate`
-`c533945a0625fbe190828c546fcd93926c19a720cbaece9ae8633aafdd38da04`, `okkama-ext-macros-0.1.0.crate`
-`b1371e19eeb31fb8c5aaf4041851a30177547e755dd6796b9afdad059e141f2b`, `okkama-ext-0.1.0.crate`
-`033bca715b17d61834896c485557afe2df77c81c0700fd43a541d7c9f2c2c4ff`), unpack the three and patch all
-three crates, not only `okkama-ext`.
-`native/Cargo.lock` records the SDK as such a patched path today; once the SDK resolves from
-crates.io the lock must be refreshed once.
+`native/Cargo.toml` asks for `okkama-ext = "0.1.0"` from crates.io, and `native/Cargo.lock` pins
+the checksums of the SDK crates; `blade build` builds with `--locked`.
 
 From a clean checkout of this repository, the whole path (a fresh project with a copy of the
 package as `pkg/memcached`, `blade sync`, `blade build`, `blade run` of the quickstart, every
@@ -404,13 +387,17 @@ cargo test --manifest-path core/Cargo.toml --locked --test live -- --test-thread
 # End to end: a clean Blade project with this repository copied as
 # pkg/memcached; blade sync, blade build, blade run (quickstart, output
 # compared), then tests/commands.ok and tests/lifecycle.ok through the
-# extension. okkama and blade 0.7.2 on PATH.
-OKKAMA_EXT_SDK=/path/to/okkama/okkama-rs/crates/okkama-ext scripts/okkama-tests.sh
+# extension. okkama and blade 0.7.5 on PATH; the SDK from crates.io.
+OKKAMA_SDK_PUBLISHED=1 scripts/okkama-tests.sh
+# An unreleased SDK instead, packed from an Okkama checkout (all three
+# .crate sha256, see CI):
+#   scripts/sdk-candidate.sh /path/to/okkama "$PWD/.test/sdk" NAME-VERSION.crate=SHA256...
+#   OKKAMA_SDK_CANDIDATE="$PWD/.test/sdk" scripts/okkama-tests.sh
 
 scripts/memcached-down.sh                 # stop them when done
 ```
 
-`scripts/install-okkama.sh 0.7.2 macos-aarch64 PREFIX` installs a released toolchain after checking
+`scripts/install-okkama.sh 0.7.5 macos-aarch64 PREFIX` installs a released toolchain after checking
 its `.sha256` against the release and against the checksum pinned in the script.
 
 What the suites cover, in Rust and again from Okkama through the extension: every command and its
@@ -430,29 +417,28 @@ a malformed reply dropping it, `close` during a handshake.
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml), on pushes and pull requests, read-only
 token, no secrets ([runs](https://github.com/Okkama-lang/okkama-memcached/actions/workflows/ci.yml)):
 
-- **okkama** (Ubuntu 24.04, x86_64): installs released Okkama 0.7.2 (checksum verified) and runs
+- **okkama** (Ubuntu 24.04, x86_64): installs released Okkama 0.7.5 (checksum verified) and runs
   `scripts/check.sh`.
 - **core** (Ubuntu 24.04, x86_64): `rustfmt --check` (core and native glue), clippy `-D warnings`,
   `--locked` build, unit tests, live tests against memcached 1.6.41.
-- **extension**: builds the native extension, then `blade build`/`blade run` and the Okkama suites
-  in a clean project. **Blocked** by Okkama #1238: it needs `okkama-ext`, which is neither published
-  nor vendored here, so the job fails with that reason (never green) until the SDK is reachable
-  (repository variable `OKKAMA_EXT_SDK` = `git=URL,rev=REV`).
+- **extension** (native x86_64 runner): builds the native extension against `okkama-ext` 0.1.0 from
+  crates.io with `--locked` and an empty `CARGO_HOME`, then `blade build`/`blade run` and the Okkama
+  suites in a clean project. An unreleased SDK can be tested instead: the Okkama commit whose SDK
+  crates the job packs and the sha256 of all three (what Okkama's `tools/sdk/check.py` prints) come
+  together, as the `workflow_dispatch` inputs `sdk_candidate` and `sdk_crate_sha256` or as the pin
+  `OKKAMA_SDK_COMMIT`/`OKKAMA_SDK_SHA256` (empty); one without the other fails the run. With
+  neither and no SDK on crates.io the job **fails on purpose with `BLOCKED`**; it never shows a
+  skipped integration as green.
 
 ## Platforms
 
-- **macOS arm64**: verified locally end to end with the released 0.7.2 archive: core unit and live
-  tests; `scripts/check.sh`; `scripts/okkama-tests.sh` (clean project, `blade sync`, `blade build`,
-  `blade run` of the quickstart, both suites), also with `OKKAMA_EXT_CHECK=1`.
-- **Linux x86_64**: the Okkama checks and the Rust core with its live tests (cancellation against a
-  frozen server included) run in CI on Ubuntu 24.04. The extension has not run natively on Linux:
-  the CI job is blocked as described above. Under emulation only: the extension cross-compiled for
-  `x86_64-unknown-linux-gnu` (rustc 1.99 in an arm64 container), then the released Linux 0.7.2
-  `okkama` in an emulated amd64 container ran the module tests, the quickstart (output identical),
-  `tests/commands.ok` with `OKKAMA_EXT_CHECK=1`, and the `lifecycle.ok` cases that need no control
-  of the server (shared client, close, authentication, connect failures) against the same
-  memcached containers. The frozen-server and restart cases need Docker from inside the test and
-  ran on macOS only.
+- **macOS arm64**: verified locally end to end with the released 0.7.5 archive and `okkama-ext`
+  0.1.0 from crates.io: `scripts/check.sh`; `scripts/okkama-tests.sh` (clean project, `blade sync`,
+  `blade build`, `blade run` of the quickstart, both suites, the frozen server and the restart
+  included).
+- **Linux x86_64**: everything runs in CI on a native Ubuntu 24.04 x86_64 runner: the Okkama
+  checks, the Rust core with its live tests, and the extension end to end (`blade build`,
+  `blade run`, both suites, the frozen server and the restart included).
 
 ## License
 
@@ -470,7 +456,6 @@ any additional terms or conditions.
 
 The native library is built from `native/` and `core/` together with the Rust crates pinned in
 `native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
-distributes a built library has to follow them too. The SDK crates (`okkama-ext`,
-`okkama-ext-abi`, `okkama-ext-macros`) are MIT OR Apache-2.0 from Okkama `31325422a` (#1238) on;
-SDK revisions before it, such as d79ec7cc4, are GPL-3.0-only, and a distributed library built
-with one of those may have to meet GPL-3.0 terms.
+distributes a built library has to follow them too. The SDK crates this package builds against
+(`okkama-ext`, `okkama-ext-abi` and `okkama-ext-macros` 0.1.0 from crates.io) are MIT OR
+Apache-2.0.
