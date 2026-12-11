@@ -439,3 +439,23 @@ token, no secrets ([runs](https://github.com/Okkama-lang/okkama-memcached/action
 - **Linux x86_64**: everything runs in CI on a native Ubuntu 24.04 x86_64 runner: the Okkama
   checks, the Rust core with its live tests, and the extension end to end (`blade build`,
   `blade run`, both suites, the frozen server and the restart included).
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT license ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in
+this package by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without
+any additional terms or conditions.
+
+The native library is built from `native/` and `core/` together with the Rust crates pinned in
+`native/Cargo.lock` and the Okkama Rust SDK. Those keep their own licenses, and whoever
+distributes a built library has to follow them too. The SDK crates this package builds against
+(`okkama-ext`, `okkama-ext-abi` and `okkama-ext-macros` 0.1.0 from crates.io) are MIT OR
+Apache-2.0.
