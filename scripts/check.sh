@@ -34,7 +34,7 @@ python3 -I - "$here" <<'PY' || status=1
 import re, sys, pathlib
 root = pathlib.Path(sys.argv[1])
 readme = (root / "README.md").read_text(encoding="utf-8")
-m = re.search(r"<!-- quickstart:begin -->\n```okkama\n(.*?)```\n<!-- quickstart:end -->", readme, re.S)
+m = re.search(r"<!-- quickstart:begin -->\n```(?:okkama|typescript)\n(.*?)```\n<!-- quickstart:end -->", readme, re.S)
 if not m:
     sys.exit("README.md has no quickstart block between the markers")
 if m.group(1) != (root / "examples/quickstart.ok").read_text(encoding="utf-8"):
