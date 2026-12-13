@@ -57,7 +57,7 @@ project and compared with `examples/quickstart.expected`; `scripts/check.sh` kee
 identical to both. It expects `MEMCACHED_PORT` (and `MEMCACHED_HOST` if not 127.0.0.1).
 
 <!-- quickstart:begin -->
-```okkama
+```typescript
 module quickstart;
 
 import "pkg/memcached/src/memcached" take Client, Expiry, CasOutcome, MemcachedError;
